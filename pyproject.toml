@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "triost-cli"
+version = "0.1.0"
+description = "A modular Python CLI and library for infrastructure management, server provisioning, and hosting automation."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "TriZync Solution" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "requests>=2.31",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["triost_cli*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
