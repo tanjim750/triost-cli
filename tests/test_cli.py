@@ -9,6 +9,9 @@ from triost_cli import cli
 from triost_cli.config import ConfigError
 from triost_cli.pve_api import (
     ProxmoxAuthenticationError,
+    ProxmoxCommandNotFoundError,
+    ProxmoxCommandSubmissionError,
+    ProxmoxCommandTimeoutError,
     ProxmoxConnectionError,
     ProxmoxGuestAgentError,
     ProxmoxHTTPError,
@@ -19,7 +22,7 @@ from triost_cli.pve_api import (
     ProxmoxVMNotRunningError,
 )
 
-from .conftest import TOKEN_SECRET
+from .conftest import TOKEN_SECRET, make_response
 
 
 @pytest.fixture
@@ -230,3 +233,205 @@ def test_vm_command_errors(client, capsys, exc, code):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.startswith("triost: error: ")
+
+
+# Guest command execution ------------------------------------------------------
+
+STATUS_OK = {
+    "vmid": 102, "pid": 4242, "exited": True, "success": True, "exitcode": 0, "signal": None,
+    "stdout": "root\n", "stderr": "", "stdout_truncated": False, "stderr_truncated": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["pve", "execute-command", "102", "--", "whoami"], ["whoami"]),
+        (["pve", "execute-command", "102", "--", "free", "-h"], ["free", "-h"]),
+        (["pve", "execute-command", "102", "--", "sh", "-c", "echo 'a b'"], ["sh", "-c", "echo 'a b'"]),
+        (["pve", "execute-command", "102", "--", "grep", "--", "-x", ""], ["grep", "--", "-x", ""]),
+        (["pve", "execute-command", "102", "--", "ls", "--timeout", "5"], ["ls", "--timeout", "5"]),
+        (["pve", "execute-command", "102", "uptime"], ["uptime"]),
+    ],
+)
+def test_parse_command_preserves_arguments(argv, expected):
+    args = cli.parse_args(argv)
+    assert args.command == "execute-command"
+    assert args.cmd_args == expected
+    assert args.timeout is None
+
+
+def test_parse_execute_timeout():
+    args = cli.parse_args(["pve", "execute-command", "102", "--timeout", "120", "--", "uptime"])
+    assert (args.vmid, args.timeout, args.cmd_args) == (102, 120.0, ["uptime"])
+
+
+def test_parse_get_command_status():
+    args = cli.parse_args(["pve", "get-command-status", "102", "12345"])
+    assert (args.command, args.vmid, args.pid) == ("get-command-status", 102, 12345)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["pve", "execute-command", "102"],
+        ["pve", "execute-command", "102", "--"],
+        ["pve", "start-command", "102", "--"],
+        ["pve", "execute-command", "102", "ls", "--", "-la"],
+        ["pve", "execute-command", "99", "--", "whoami"],
+        ["pve", "execute-command", "102", "--timeout", "0", "--", "uptime"],
+        ["pve", "execute-command", "102", "--timeout", "abc", "--", "uptime"],
+        ["pve", "get-command-status", "102"],
+        ["pve", "get-command-status", "102", "0"],
+        ["pve", "get-command-status", "102", "abc"],
+        ["pve", "get-version", "--", "x"],
+    ],
+)
+def test_invalid_exec_arguments_exit_2(argv, capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(argv)
+    assert exc_info.value.code == cli.EXIT_USAGE
+
+
+def test_start_command_cli(client, capsys):
+    client.start_command.return_value = 4242
+    assert cli.main(["pve", "start-command", "102", "--", "whoami"]) == cli.EXIT_OK
+    client.start_command.assert_called_once_with(102, ["whoami"])
+    assert json.loads(capsys.readouterr().out) == {"vmid": 102, "pid": 4242}
+
+
+def test_get_command_status_cli_running_is_success(client, capsys):
+    client.get_command_status.return_value = {**STATUS_OK, "exited": False, "success": None, "exitcode": None}
+    assert cli.main(["pve", "get-command-status", "102", "4242"]) == cli.EXIT_OK
+    client.get_command_status.assert_called_once_with(102, 4242)
+
+
+def test_get_command_status_cli_reports_failed_command_with_exit_0(client, capsys):
+    client.get_command_status.return_value = {**STATUS_OK, "success": False, "exitcode": 3}
+    assert cli.main(["pve", "get-command-status", "102", "4242"]) == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["exitcode"] == 3
+
+
+def test_execute_command_cli_success(client, capsys):
+    client.execute_command.return_value = STATUS_OK
+    assert cli.main(["pve", "execute-command", "102", "--timeout", "120", "--", "uptime"]) == cli.EXIT_OK
+    client.execute_command.assert_called_once_with(102, ["uptime"], timeout=120.0)
+    assert json.loads(capsys.readouterr().out) == STATUS_OK
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {**STATUS_OK, "success": False, "exitcode": 1},
+        {**STATUS_OK, "success": False, "exitcode": None, "signal": 9},
+    ],
+)
+def test_execute_command_cli_failed_guest_command(client, capsys, result):
+    client.execute_command.return_value = result
+    assert cli.main(["pve", "execute-command", "102", "--", "false"]) == cli.EXIT_COMMAND_FAILED
+    assert json.loads(capsys.readouterr().out) == result  # result still printed
+
+
+def test_execute_command_cli_truncated_output_is_reported(client, capsys):
+    client.execute_command.return_value = {**STATUS_OK, "stdout_truncated": True}
+    assert cli.main(["pve", "execute-command", "102", "--", "cat", "/big"]) == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["stdout_truncated"] is True
+
+
+def test_execute_command_cli_timeout(client, capsys):
+    client.execute_command.side_effect = ProxmoxCommandTimeoutError(
+        "Command PID 777 on VM 102 did not exit within 5s. It was not terminated and may still be running.",
+        vmid=102, pid=777, timeout=5.0, status=None,
+    )
+    assert cli.main(["pve", "execute-command", "102", "--timeout", "5", "--", "sleep", "60"]) == cli.EXIT_COMMAND_TIMEOUT
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"vmid": 102, "pid": 777, "exited": False, "timed_out": True, "timeout": 5.0}
+    assert "triost pve get-command-status 102 777" in captured.err
+    assert "not terminated" in captured.err
+
+
+def test_execute_command_cli_ambiguous_submission(client, capsys):
+    client.execute_command.side_effect = ProxmoxCommandSubmissionError("unknown whether it started")
+    assert cli.main(["pve", "execute-command", "102", "--", "reboot"]) == cli.EXIT_SUBMISSION_UNKNOWN
+    assert capsys.readouterr().out == ""
+
+
+def test_execute_command_cli_polling_error_shows_pid_note(client, capsys):
+    exc = ProxmoxConnectionError("Could not connect.")
+    exc.add_note("The command was started on VM 102 as PID 31337 and was not resubmitted.")
+    client.execute_command.side_effect = exc
+    assert cli.main(["pve", "execute-command", "102", "--", "uptime"]) == cli.EXIT_CONNECTION
+    assert "triost: note: The command was started on VM 102 as PID 31337" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("exc", "code"),
+    [
+        (ProxmoxCommandNotFoundError(500, "Invalid parameter 'pid'"), cli.EXIT_NOT_FOUND),
+        (ProxmoxGuestAgentError(500, "agent not running"), cli.EXIT_UNAVAILABLE),
+        (ProxmoxPermissionError(403, "forbidden"), cli.EXIT_AUTH),
+        (ProxmoxResponseError("malformed"), cli.EXIT_ERROR),
+    ],
+)
+def test_get_command_status_cli_errors(client, capsys, exc, code):
+    client.get_command_status.side_effect = exc
+    assert cli.main(["pve", "get-command-status", "102", "4242"]) == code
+    assert capsys.readouterr().out == ""
+
+
+# Unknown-PID errors end to end (real ProxmoxClient, mocked HTTP) ---------------
+
+
+@pytest.fixture
+def real_client_session(monkeypatch, config, session):
+    from triost_cli.pve_api import ProxmoxClient
+
+    monkeypatch.setattr(cli, "load_config", lambda env_file=None: config)
+    monkeypatch.setattr(cli, "ProxmoxClient", lambda cfg: ProxmoxClient(config=cfg, session=session))
+    return session
+
+
+@pytest.mark.parametrize(
+    "reason", ["Agent error: PID ld does not exist", "Agent error: Invalid parameter 'pid'"]
+)
+def test_get_command_status_unknown_pid_exits_6(real_client_session, capsys, reason):
+    real_client_session.request.return_value = make_response(500, {"data": None}, reason=reason)
+    assert cli.main(["pve", "get-command-status", "102", "2537409"]) == cli.EXIT_NOT_FOUND
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert reason in captured.err
+    assert "no record of this PID" in captured.err
+
+
+def test_get_command_status_unrelated_500_exits_1(real_client_session, capsys):
+    real_client_session.request.return_value = make_response(500, {"data": None}, reason="Internal Server Error")
+    assert cli.main(["pve", "get-command-status", "102", "2537409"]) == cli.EXIT_ERROR
+
+
+def test_get_command_status_repeated_then_unavailable(real_client_session, capsys):
+    completed = {"exited": 1, "exitcode": 0, "out-data": "ok\n"}
+    real_client_session.request.side_effect = [
+        make_response(payload={"data": completed}),
+        make_response(payload={"data": completed}),
+        make_response(500, {"data": None}, reason="Agent error: PID ld does not exist"),
+    ]
+    argv = ["pve", "get-command-status", "102", "2537409"]
+    assert cli.main(argv) == cli.EXIT_OK
+    first = json.loads(capsys.readouterr().out)
+    assert cli.main(argv) == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out) == first
+    assert cli.main(argv) == cli.EXIT_NOT_FOUND
+
+
+def test_execute_command_unknown_pid_while_polling_exits_6(real_client_session, capsys, monkeypatch):
+    from triost_cli import pve_api
+
+    monkeypatch.setattr(pve_api.time, "sleep", lambda s: None)
+    real_client_session.request.side_effect = [
+        make_response(payload={"data": {"pid": 31337}}),
+        make_response(500, {"data": None}, reason="Agent error: PID ld does not exist"),
+    ]
+    assert cli.main(["pve", "execute-command", "102", "--", "uptime"]) == cli.EXIT_NOT_FOUND
+    err = capsys.readouterr().err
+    assert "PID 31337" in err
+    assert "not resubmitted" in err

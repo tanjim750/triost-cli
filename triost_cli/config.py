@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 from dotenv import dotenv_values, find_dotenv
 
 DEFAULT_REQUEST_TIMEOUT = 15.0
+DEFAULT_EXEC_TIMEOUT = 60.0
+DEFAULT_POLL_INTERVAL = 1.0
 
 _API_PATH = "/api2/json"
 # user@realm!tokenname (token name rules follow Proxmox: starts with a letter).
@@ -37,6 +39,8 @@ class PveConfig:
     node: str | None = None
     ca_cert_path: str | None = None
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
+    exec_timeout: float = DEFAULT_EXEC_TIMEOUT
+    poll_interval: float = DEFAULT_POLL_INTERVAL
 
     @property
     def api_url(self) -> str:
@@ -82,7 +86,9 @@ def load_config(
         token_secret=_parse_token_secret(get("PVE_TOKEN_SECRET")),
         node=_parse_node(get("PVE_NODE")),
         ca_cert_path=_parse_ca_cert_path(get("PVE_CA_CERT_PATH")),
-        request_timeout=_parse_timeout(get("PVE_REQUEST_TIMEOUT")),
+        request_timeout=_parse_seconds("PVE_REQUEST_TIMEOUT", get("PVE_REQUEST_TIMEOUT"), DEFAULT_REQUEST_TIMEOUT),
+        exec_timeout=_parse_seconds("PVE_EXEC_TIMEOUT", get("PVE_EXEC_TIMEOUT"), DEFAULT_EXEC_TIMEOUT),
+        poll_interval=_parse_seconds("PVE_POLL_INTERVAL", get("PVE_POLL_INTERVAL"), DEFAULT_POLL_INTERVAL),
     )
 
 
@@ -142,13 +148,13 @@ def _parse_ca_cert_path(raw: str) -> str | None:
     return str(path)
 
 
-def _parse_timeout(raw: str) -> float:
+def _parse_seconds(name: str, raw: str, default: float) -> float:
     if not raw:
-        return DEFAULT_REQUEST_TIMEOUT
+        return default
     try:
         value = float(raw)
     except ValueError:
-        raise ConfigError("PVE_REQUEST_TIMEOUT must be a number of seconds.") from None
+        raise ConfigError(f"{name} must be a number of seconds.") from None
     if not math.isfinite(value) or value <= 0:
-        raise ConfigError("PVE_REQUEST_TIMEOUT must be a positive number of seconds.")
+        raise ConfigError(f"{name} must be a positive number of seconds.")
     return value

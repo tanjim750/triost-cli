@@ -180,3 +180,42 @@ def test_non_pve_variables_are_ignored(tmp_path):
 def test_api_url_never_duplicates_api_path(tmp_path, raw):
     cfg = load(tmp_path, PVE_BASE_URL=raw)
     assert cfg.api_url == "https://pve.example.test:8006/api2/json"
+
+
+# Execution settings -------------------------------------------------------------
+
+
+def test_exec_settings_defaults(tmp_path):
+    cfg = load(tmp_path)
+    assert cfg.exec_timeout == 60.0
+    assert cfg.poll_interval == 1.0
+
+
+def test_exec_settings_from_env(tmp_path):
+    cfg = load(tmp_path, PVE_EXEC_TIMEOUT="120", PVE_POLL_INTERVAL="0.5")
+    assert (cfg.exec_timeout, cfg.poll_interval) == (120.0, 0.5)
+
+
+@pytest.mark.parametrize("name", ["PVE_EXEC_TIMEOUT", "PVE_POLL_INTERVAL"])
+@pytest.mark.parametrize("value", ["abc", "0", "-1", "nan", "inf"])
+def test_invalid_exec_settings(tmp_path, name, value):
+    with pytest.raises(ConfigError, match=name):
+        load(tmp_path, **{name: value})
+
+
+def test_env_example_matches_config_contract():
+    keys = {
+        line.split("=", 1)[0]
+        for line in (Path(__file__).parents[1] / ".env.example").read_text().splitlines()
+        if line and not line.startswith("#")
+    }
+    assert keys == {
+        "PVE_BASE_URL",
+        "PVE_NODE",
+        "PVE_TOKEN_ID",
+        "PVE_TOKEN_SECRET",
+        "PVE_CA_CERT_PATH",
+        "PVE_REQUEST_TIMEOUT",
+        "PVE_EXEC_TIMEOUT",
+        "PVE_POLL_INTERVAL",
+    }

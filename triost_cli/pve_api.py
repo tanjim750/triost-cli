@@ -8,8 +8,10 @@ performs no printing; results are returned and failures are raised as
 from __future__ import annotations
 
 import logging
+import math
 import re
-from collections.abc import Mapping
+import time
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import requests
@@ -34,6 +36,15 @@ _AGENT_UNAVAILABLE_RE = re.compile(
 )
 _AGENT_TIMEOUT_RE = re.compile(r"got timeout", re.IGNORECASE)
 _VM_NOT_RUNNING_RE = re.compile(r"\bVM \d+ not running\b", re.IGNORECASE)
+# Unknown-PID errors from guest-exec-status, as relayed by Proxmox ("Agent error: ...").
+# QEMU < 8.2: "Invalid parameter 'pid'". QEMU >= 8.2: the format string lacks a '%',
+# so the agent literally reports "PID ld does not exist" (or "lld"); a number is also accepted.
+_PID_NOT_FOUND_RE = re.compile(
+    r"\binvalid parameter 'pid'|\bPID (?:\d+|l?ld|I64d) does not exist\b", re.IGNORECASE
+)
+
+# Guest PIDs are positive 32-bit values (Linux and Windows).
+MAX_GUEST_PID = 2**32 - 1
 
 
 class ProxmoxError(Exception):
@@ -79,6 +90,37 @@ class ProxmoxVMNotRunningError(ProxmoxHTTPError):
 
 class ProxmoxGuestAgentError(ProxmoxHTTPError):
     """The QEMU Guest Agent is not configured, not running, or not responding."""
+
+
+class ProxmoxCommandNotFoundError(ProxmoxHTTPError):
+    """The guest agent has no record of the PID.
+
+    The PID never existed, its record is no longer available (for example after
+    its completed result was retrieved), or the agent restarted. The agent's
+    error does not say which.
+    """
+
+
+class ProxmoxCommandSubmissionError(ProxmoxError):
+    """Submitting a guest command failed in a way that leaves it unknown whether it started.
+
+    The command was not resubmitted. Check the guest before running it again.
+    """
+
+
+class ProxmoxCommandTimeoutError(ProxmoxError):
+    """``execute_command()`` reached its deadline before the command exited.
+
+    The remote process was not terminated and may still be running. ``pid``
+    identifies it for :meth:`ProxmoxClient.get_command_status`.
+    """
+
+    def __init__(self, message: str, vmid: int, pid: int, timeout: float, status: dict[str, Any] | None) -> None:
+        super().__init__(message)
+        self.vmid = vmid
+        self.pid = pid
+        self.timeout = timeout
+        self.status = status
 
 
 class ProxmoxResponseError(ProxmoxError):
@@ -338,6 +380,131 @@ class ProxmoxClient:
         """
         return self._agent_get(vmid, "network-get-interfaces", list)
 
+    # Guest command execution (runs with the guest agent's privileges: root/SYSTEM) --
+
+    def start_command(self, vmid: int | str, command: Sequence[str]) -> int:
+        """Start ``command`` in the guest and return its guest PID (``POST .../agent/exec``).
+
+        ``command`` is a list of program + arguments, passed to the guest as-is:
+        argument boundaries are preserved and no shell is involved. The call
+        returns immediately; use :meth:`get_command_status` for the result.
+        Requires ``VM.GuestAgent.Unrestricted``.
+
+        Returns:
+            The guest PID (int).
+
+        Raises:
+            ValueError: invalid ``vmid`` or ``command``.
+            ConfigError: ``PVE_NODE`` is not set.
+            ProxmoxCommandSubmissionError: the request failed in a way that leaves it
+                unknown whether the command started (timeout, connection loss, agent
+                timeout, gateway error), or it succeeded without a valid PID.
+                The command is never resubmitted.
+            ProxmoxVMNotFoundError, ProxmoxVMNotRunningError, ProxmoxGuestAgentError,
+            ProxmoxPermissionError, ProxmoxHTTPError: the command was not started.
+        """
+        vmid = validate_vmid(vmid)
+        args = validate_command(command)
+        endpoint = f"{self._vm_path(vmid)}/agent/exec"
+        try:
+            data = self.request("POST", endpoint, data={"command": args})
+        except ProxmoxError as exc:
+            if _is_ambiguous_submission(exc):
+                raise ProxmoxCommandSubmissionError(
+                    f"Submitting a command to VM {vmid} failed and it is unknown whether it started "
+                    f"({exc}) It was not resubmitted; check the guest before running it again."
+                ) from None
+            raise
+        pid = data.get("pid") if isinstance(data, dict) else None
+        if isinstance(pid, bool) or not isinstance(pid, int) or not 1 <= pid <= MAX_GUEST_PID:
+            raise ProxmoxCommandSubmissionError(
+                f"VM {vmid} accepted the command but returned no valid PID. "
+                "The command may be running; it was not resubmitted."
+            )
+        return pid
+
+    def get_command_status(self, vmid: int | str, pid: int | str) -> dict[str, Any]:
+        """Return the status of a guest command (``GET .../agent/exec-status?pid=``).
+
+        Completed results: upstream QEMU documents that the agent reaps a finished
+        command's record once it has reported it. Live behaviour can differ (a
+        completed result has been returned more than once before the PID became
+        unavailable). Neither is guaranteed: keep the first completed result and
+        do not depend on retrieving it again. Once the record is gone, queries
+        raise :class:`ProxmoxCommandNotFoundError`.
+        Requires ``VM.GuestAgent.Unrestricted``.
+
+        Returns:
+            ``{"vmid", "pid", "exited", "success", "exitcode", "signal", "stdout",
+            "stderr", "stdout_truncated", "stderr_truncated"}``. While the command
+            runs, ``exited`` is False and ``success``/``exitcode``/``signal`` are None.
+            When it has exited, ``success`` is True only for exit code 0 without a signal.
+
+        Raises:
+            ValueError: invalid ``vmid`` or ``pid``.
+            ProxmoxCommandNotFoundError: the agent has no record of the PID.
+            ProxmoxResponseError: malformed status.
+            Other ProxmoxError subclasses as for the other guest agent helpers.
+        """
+        vmid = validate_vmid(vmid)
+        pid = validate_pid(pid)
+        data = self.request("GET", f"{self._vm_path(vmid)}/agent/exec-status", params={"pid": pid})
+        return _parse_exec_status(vmid, pid, data)
+
+    def execute_command(
+        self, vmid: int | str, command: Sequence[str], timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Start ``command`` and poll until it exits or ``timeout`` passes.
+
+        ``timeout`` (seconds) defaults to ``PVE_EXEC_TIMEOUT`` and covers submission
+        plus polling, measured with a monotonic clock. Polls every
+        ``PVE_POLL_INTERVAL`` seconds. A single in-flight HTTP request can extend
+        the wait by up to ``PVE_REQUEST_TIMEOUT``.
+
+        Returns:
+            The final :meth:`get_command_status` result. HTTP success does not mean
+            the command succeeded: check ``success``, ``exitcode`` and ``signal``.
+
+        Raises:
+            ValueError: invalid ``vmid``, ``command`` or ``timeout``.
+            ProxmoxCommandTimeoutError: the deadline passed first. The process was
+                not terminated; the exception carries ``vmid`` and ``pid``.
+            ProxmoxCommandSubmissionError: see :meth:`start_command`.
+            Any ProxmoxError raised while polling, re-raised with ``vmid`` and ``pid``
+            attributes and a note; the command is never resubmitted.
+        """
+        vmid = validate_vmid(vmid)
+        args = validate_command(command)
+        limit = self._config.exec_timeout if timeout is None else _positive_seconds(timeout, "timeout")
+        deadline = time.monotonic() + limit
+
+        pid = self.start_command(vmid, args)
+        logger.debug("Guest command started on VM %s as PID %s", vmid, pid)
+        while True:
+            try:
+                status = self.get_command_status(vmid, pid)
+            except ProxmoxError as exc:
+                exc.vmid = vmid  # type: ignore[attr-defined]
+                exc.pid = pid  # type: ignore[attr-defined]
+                exc.add_note(
+                    f"The command was started on VM {vmid} as PID {pid} and was not resubmitted. "
+                    "If it had already finished, its result may no longer be retrievable."
+                )
+                raise
+            if status["exited"]:
+                return status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProxmoxCommandTimeoutError(
+                    f"Command PID {pid} on VM {vmid} did not exit within {limit:g}s. "
+                    "It was not terminated and may still be running.",
+                    vmid=vmid,
+                    pid=pid,
+                    timeout=limit,
+                    status=status,
+                )
+            time.sleep(min(self._config.poll_interval, remaining))
+
     # Internals ------------------------------------------------------------
 
     def _node_path(self) -> str:
@@ -427,8 +594,111 @@ def validate_vmid(vmid: int | str) -> int:
     return value
 
 
+def validate_pid(pid: int | str) -> int:
+    """Return ``pid`` as an int if it is a valid guest PID (1–4294967295). Raises ValueError otherwise."""
+    if isinstance(pid, bool):
+        value = None
+    elif isinstance(pid, int):
+        value = pid
+    elif isinstance(pid, str) and pid.isascii() and pid.isdigit():
+        value = int(pid)
+    else:
+        value = None
+    if value is None or not 1 <= value <= MAX_GUEST_PID:
+        raise ValueError(f"Invalid PID {str(pid)[:20]!r}: must be an integer from 1 to {MAX_GUEST_PID}.")
+    return value
+
+
+def validate_command(command: Sequence[str]) -> list[str]:
+    """Return ``command`` as a list of strings (program + arguments).
+
+    A plain string is rejected rather than split, so no implicit shell parsing
+    happens. Error messages never include the arguments.
+    """
+    if isinstance(command, (str, bytes)) or not isinstance(command, Sequence):
+        raise ValueError("Command must be a list of program and arguments, e.g. ['free', '-h'].")
+    args = list(command)
+    if not args:
+        raise ValueError("Command must not be empty.")
+    if not all(isinstance(arg, str) for arg in args):
+        raise ValueError("Every command argument must be a string.")
+    if not args[0].strip():
+        raise ValueError("The program name (first command element) must not be empty.")
+    if any("\0" in arg for arg in args):
+        raise ValueError("Command arguments must not contain NUL characters.")
+    return args
+
+
+def _positive_seconds(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive number of seconds.")
+    return float(value)
+
+
+def _is_ambiguous_submission(exc: ProxmoxError) -> bool:
+    """True if a failed exec request may still have started the command."""
+    if isinstance(exc, ProxmoxTLSError):
+        return False  # the handshake failed before anything was sent
+    if isinstance(exc, ProxmoxConnectionError):
+        return True  # includes timeouts and dropped connections
+    if isinstance(exc, ProxmoxGuestAgentError):
+        return bool(_AGENT_TIMEOUT_RE.search(str(exc)))
+    return type(exc) is ProxmoxHTTPError and exc.status_code in (502, 503, 504)
+
+
+def _flag(data: dict[str, Any], key: str, default: bool | None = None) -> bool:
+    value = data.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if value in (0, 1):
+        return bool(value)
+    raise ProxmoxResponseError(f"Command status field '{key}' is missing or not a boolean.")
+
+
+def _optional_int(data: dict[str, Any], key: str) -> int | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ProxmoxResponseError(f"Command status field '{key}' is not an integer.")
+    return value
+
+
+def _optional_text(data: dict[str, Any], key: str) -> str:
+    value = data.get(key, "")
+    if not isinstance(value, str):
+        raise ProxmoxResponseError(f"Command status field '{key}' is not a string.")
+    return value
+
+
+def _parse_exec_status(vmid: int, pid: int, data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ProxmoxResponseError("Command status response is not an object.")
+    exited = _flag(data, "exited")
+    exitcode = _optional_int(data, "exitcode")
+    signal = _optional_int(data, "signal")
+    return {
+        "vmid": vmid,
+        "pid": pid,
+        "exited": exited,
+        "success": (exitcode == 0 and signal is None) if exited else None,
+        "exitcode": exitcode,
+        "signal": signal,
+        "stdout": _optional_text(data, "out-data"),
+        "stderr": _optional_text(data, "err-data"),
+        "stdout_truncated": _flag(data, "out-truncated", False),
+        "stderr_truncated": _flag(data, "err-truncated", False),
+    }
+
+
 def _classify_http_error(endpoint: str, detail: str) -> tuple[type[ProxmoxHTTPError], str]:
     """Map Proxmox's error message for a failed VM request to a specific exception and hint."""
+    if endpoint.endswith("/agent/exec-status") and _PID_NOT_FOUND_RE.search(detail):
+        return (
+            ProxmoxCommandNotFoundError,
+            ". The guest agent has no record of this PID: it never existed, its record is no "
+            "longer available (for example after its result was retrieved), or the agent restarted.",
+        )
     if _VM_NOT_FOUND_RE.search(detail):
         return ProxmoxVMNotFoundError, ". Check the VMID and PVE_NODE."
     if _AGENT_UNAVAILABLE_RE.search(detail) or ("/agent/" in endpoint and _AGENT_TIMEOUT_RE.search(detail)):
